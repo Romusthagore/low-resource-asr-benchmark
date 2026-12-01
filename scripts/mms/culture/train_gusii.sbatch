@@ -1,8 +1,8 @@
 #!/bin/bash
-#SBATCH --job-name=mms-gusii
+#SBATCH --job-name=mms-gusii-culture
 #SBATCH --partition=long
 #SBATCH --constraint=turing
-#SBATCH --gres=gpu:2
+#SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=48G
 #SBATCH --time=12:00:00
@@ -20,8 +20,8 @@ export OMP_NUM_THREADS=2
 export PYTHONUNBUFFERED=1
 export NCCL_DEBUG=WARN
 
-export HF_HOME=/network/scratch/a/ahomagnr/hf_cache
-export HF_DATASETS_CACHE=$HF_HOME/datasets
+export HF_HOME="/network/scratch/a/ahomagnr/huggingface_cache"
+export HF_DATASETS_CACHE="${SLURM_TMPDIR}/hf_cache_datasets"
 export HF_HUB_CACHE=$HF_HOME/hub
 export TMPDIR=/network/scratch/a/ahomagnr/tmp
 
@@ -32,7 +32,7 @@ mkdir -p logs
 OUTPUT="/network/scratch/a/ahomagnr/low-resource-asr-benchmark/outputs/mms/culture/gusii/run_001"
 mkdir -p "$OUTPUT"
 
-echo "=== MMS-1B Gusii FLEURS ==="
+echo "=== MMS-1B Gusii CULTURE ==="
 echo "Date: $(date)"
 echo "Node: $(hostname)"
 
@@ -41,9 +41,12 @@ nvidia-smi
 torchrun \
     --standalone \
     --nnodes=1 \
-    --nproc_per_node=2 \
+    --nproc_per_node=1 \
     -m src.finetuning.mms_train \
     --config configs/mms.yaml \
+    --dataset-name "/network/scratch/a/ahomagnr/DDD/DDD-Kenya-Culture" \
+    --dataset-config gusii \
+    --target-adapter-lang guz \
     --output-dir "$OUTPUT"
 
 echo "Training completed: $(date)"

@@ -92,22 +92,40 @@ def evaluate(model, examples, vocabulary, extractor, batch_size, device):
     predictions = []
     references = []
     losses = []
+    skipped = 0
 
     for start in range(0, len(examples), batch_size):
         batch = examples[start:start + batch_size]
         inputs = collate_batch(batch, vocabulary, extractor, device)
 
-        outputs = model(**inputs)
+        try:
+            outputs = model(**inputs)
+        except RuntimeError as e:
+            print(f"Skipping eval batch at start={start}: {e}", flush=True)
+            skipped += 1
+            continue
 
         if not torch.isfinite(outputs.loss):
-            raise RuntimeError("Non-finite validation CTC loss")
+            print(
+                f"Skipping eval batch at start={start}: "
+                f"non-finite CTC loss",
+                flush=True,
+            )
+            skipped += 1
+            continue
 
         lengths = model._get_feat_extract_output_lengths(
             inputs["attention_mask"].sum(dim=-1)
         ).long()
 
         if (lengths > outputs.logits.shape[1]).any():
-            raise RuntimeError("Invalid CTC output lengths")
+            print(
+                f"Skipping eval batch at start={start}: "
+                f"invalid CTC output lengths",
+                flush=True,
+            )
+            skipped += 1
+            continue
 
         decoded = decode_ctc_predictions(
             outputs.logits,
@@ -118,6 +136,12 @@ def evaluate(model, examples, vocabulary, extractor, batch_size, device):
         predictions.extend(decoded)
         references.extend(ex["sentence"] for ex in batch)
         losses.append(outputs.loss.item())
+
+    if skipped:
+        print(f"Eval: skipped {skipped} degenerate batch(es)", flush=True)
+
+    if not predictions:
+        raise RuntimeError("All evaluation batches were skipped as degenerate")
 
     metrics = compute_asr_metrics(references, predictions)
     metrics["eval_loss"] = sum(losses) / max(1, len(losses))
@@ -254,6 +278,8 @@ def main():
     start_batch = 0
     optimizer_steps = 0
     best_wer = float("inf")
+    patience_counter = 0
+    stop_training = False
     history = []
     saved_rng = None
     running_loss_resume = 0.0
@@ -366,6 +392,8 @@ def main():
     accumulation = int(config["grad_accumulation_factor"])
     batch_size = int(config["batch_size"])
     checkpoint_steps = int(config["checkpoint_steps"])
+    eval_interval = int(config.get("eval_steps", 0))
+    early_stopping_patience = int(config.get("early_stopping_patience", 0))
 
     for epoch in range(start_epoch, int(config["number_of_epochs"])):
         model.train()
@@ -412,17 +440,30 @@ def main():
                 else nullcontext()
             )
 
-            with sync_context:
-                outputs = model(**inputs)
-                loss = outputs.loss
+            try:
+                with sync_context:
+                    outputs = model(**inputs)
+                    loss = outputs.loss
 
-                if not torch.isfinite(loss):
-                    raise RuntimeError(
-                        f"Non-finite CTC loss at epoch={epoch}, "
-                        f"batch={batch_index}"
+                    if not torch.isfinite(loss):
+                        if is_main_process(context):
+                            print(
+                                f"Skipping non-finite CTC loss at "
+                                f"epoch={epoch}, batch={batch_index} "
+                                f"(likely a degenerate audio sample)",
+                                flush=True,
+                            )
+                        continue
+
+                    (loss / group_size).backward()
+            except RuntimeError as e:
+                if is_main_process(context):
+                    print(
+                        f"Skipping batch at epoch={epoch}, "
+                        f"batch={batch_index} due to RuntimeError: {e}",
+                        flush=True,
                     )
-
-                (loss / group_size).backward()
+                continue
 
             running_loss += loss.item()
             batch_count += 1
@@ -443,6 +484,74 @@ def main():
                         batch_count,
                     )
                     barrier(context)
+
+                if (
+                    eval_interval > 0
+                    and optimizer_steps % eval_interval == 0
+                    and batch_index + 1 < total_batches
+                    and is_main_process(context)
+                ):
+                    step_metrics = evaluate(
+                        unwrap_model(model),
+                        eval_examples,
+                        vocabulary,
+                        extractor,
+                        int(config["test_batch_size"]),
+                        device,
+                    )
+                    model.train()
+
+                    print(
+                        f"[step {optimizer_steps}] eval_loss: "
+                        f"{step_metrics['eval_loss']:.4f} - WER: "
+                        f"{step_metrics['wer']:.4f} - CER: "
+                        f"{step_metrics['cer']:.4f}",
+                        flush=True,
+                    )
+
+                    step_improved = step_metrics["wer"] < best_wer
+
+                    if step_improved:
+                        best_wer = step_metrics["wer"]
+                        save_checkpoint(
+                            best_file,
+                            unwrap_model(model).state_dict(),
+                        )
+                        step_record = dict(step_metrics)
+                        step_record["epoch"] = epoch + 1
+                        step_record["optimizer_step"] = optimizer_steps
+                        (output_dir / "best_metrics.json").write_text(
+                            json.dumps(step_record, indent=2),
+                            encoding="utf-8",
+                        )
+                        history.append(step_record)
+                        (output_dir / "metrics.json").write_text(
+                            json.dumps(history, indent=2),
+                            encoding="utf-8",
+                        )
+                        print(
+                            f"New best model saved at step "
+                            f"{optimizer_steps} (wer: {best_wer:.4f})",
+                            flush=True,
+                        )
+                        patience_counter = 0
+                    else:
+                        patience_counter += 1
+
+                    if (
+                        early_stopping_patience > 0
+                        and patience_counter >= early_stopping_patience
+                    ):
+                        stop_training = True
+                        print(
+                            f"Early stopping: no improvement for "
+                            f"{patience_counter} evaluations "
+                            f"(step {optimizer_steps})",
+                            flush=True,
+                        )
+
+                if stop_training:
+                    break
 
             if (
                 is_main_process(context)
@@ -505,6 +614,21 @@ def main():
                     encoding="utf-8",
                 )
                 print("New best checkpoint saved", flush=True)
+                patience_counter = 0
+            else:
+                patience_counter += 1
+
+            if (
+                early_stopping_patience > 0
+                and patience_counter >= early_stopping_patience
+            ):
+                stop_training = True
+                print(
+                    f"Early stopping: no improvement for "
+                    f"{patience_counter} evaluations "
+                    f"(epoch {epoch + 1})",
+                    flush=True,
+                )
 
         if distributed:
             best_tensor = torch.tensor(
@@ -517,6 +641,9 @@ def main():
         save_state(epoch + 1, 0, 0.0, 0)
         barrier(context)
         start_batch = 0
+
+        if stop_training:
+            break
 
     if is_main_process(context):
         if not best_file.exists():

@@ -1,7 +1,7 @@
 #!/bin/bash
 #SBATCH --job-name=afrihubert-xlarge-luhya-culture
 #SBATCH --partition=long
-#SBATCH --gres=gpu:rtx8000:2
+#SBATCH --gres=gpu:rtx8000:1
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=250G
 #SBATCH --time=12:00:00
@@ -14,7 +14,9 @@ cd ~/low-resource-asr-benchmark
 source /home/mila/a/ahomagnr/venvs/asr-benchmark-clean/bin/activate
 export LD_LIBRARY_PATH="/cvmfs/ai.mila.quebec/apps/x86_64/debian/anaconda/3/lib:${LD_LIBRARY_PATH:-}"
 
-export HF_DATASETS_CACHE="/network/scratch/a/ahomagnr/hf_cache/datasets/${SLURM_JOB_ID}"
+export HF_HOME="/network/scratch/a/ahomagnr/huggingface_cache"
+mkdir -p "$HF_HOME"
+export HF_DATASETS_CACHE="${SLURM_TMPDIR}/hf_cache_datasets"
 mkdir -p "$HF_DATASETS_CACHE"
 trap 'rm -rf "$HF_DATASETS_CACHE"' EXIT
 
@@ -31,7 +33,7 @@ mkdir -p "$OUTPUT"
 torchrun \
     --standalone \
     --nnodes=1 \
-    --nproc_per_node=2 \
+    --nproc_per_node=1 \
     -m src.finetuning.afrihubert_train \
     --config configs/afrihubert_xlarge.yaml \
     --dataset-name "$DATASET" \

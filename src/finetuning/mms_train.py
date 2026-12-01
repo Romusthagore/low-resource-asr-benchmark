@@ -17,6 +17,7 @@ import yaml
 from safetensors.torch import save_file, load_file
 from datasets import Audio, load_dataset, load_from_disk
 from jiwer import cer, wer
+from transformers.trainer_utils import get_last_checkpoint
 from transformers import (
     EarlyStoppingCallback,
     AutoProcessor,
@@ -50,6 +51,27 @@ def load_split(name, split, config_name=None):
         return load_dataset(name, split=split)
 
     return load_dataset(name, config_name, split=split)
+
+
+def load_train_and_valid(dataset_name, dataset_config, cfg):
+    """Load train/eval splits, falling back to carving eval from train
+    when the dataset has no dedicated eval split (e.g. the combined
+    multi-domain Hub datasets, which are train-only)."""
+    train_split = cfg.get("train_split", "train")
+    eval_split = cfg.get("eval_split", "validation")
+
+    train_ds = load_split(dataset_name, train_split, dataset_config)
+    try:
+        valid_ds = load_split(dataset_name, eval_split, dataset_config)
+    except ValueError as e:
+        if "Unknown split" not in str(e):
+            raise
+        pct = cfg.get("validation_split_pct", 0.1)
+        seed = cfg.get("seed", 42)
+        split_ds = train_ds.train_test_split(test_size=pct, seed=seed)
+        train_ds, valid_ds = split_ds["train"], split_ds["test"]
+
+    return train_ds, valid_ds
 
 
 def build_processor(train_ds, text_column, output_dir):
@@ -256,6 +278,8 @@ def main():
     parser.add_argument("--config", required=True)
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--dataset-config", default=None)
+    parser.add_argument("--dataset-name", default=None)
+    parser.add_argument("--target-adapter-lang", default=None)
     args = parser.parse_args()
 
     with open(args.config, encoding="utf-8") as f:
@@ -273,6 +297,8 @@ def main():
     output_dir.mkdir(parents=True, exist_ok=True)
 
     dataset_name = cfg["dataset_name"]
+    if args.dataset_name is not None:
+        dataset_name = args.dataset_name
     dataset_config = cfg.get("dataset_config")
     if args.dataset_config is not None:
         dataset_config = args.dataset_config
@@ -284,28 +310,13 @@ def main():
 
     if distributed:
         if rank == 0:
-            train_ds = load_split(
-                dataset_name, cfg.get("train_split", "train"), dataset_config
-            )
-            valid_ds = load_split(
-                dataset_name, cfg.get("eval_split", "validation"), dataset_config
-            )
+            train_ds, valid_ds = load_train_and_valid(dataset_name, dataset_config, cfg)
             dist.barrier()
         else:
             dist.barrier()
-            train_ds = load_split(
-                dataset_name, cfg.get("train_split", "train"), dataset_config
-            )
-            valid_ds = load_split(
-                dataset_name, cfg.get("eval_split", "validation"), dataset_config
-            )
+            train_ds, valid_ds = load_train_and_valid(dataset_name, dataset_config, cfg)
     else:
-        train_ds = load_split(
-            dataset_name, cfg.get("train_split", "train"), dataset_config
-        )
-        valid_ds = load_split(
-            dataset_name, cfg.get("eval_split", "validation"), dataset_config
-        )
+        train_ds, valid_ds = load_train_and_valid(dataset_name, dataset_config, cfg)
 
     train_ds = train_ds.cast_column(
         audio_column, Audio(sampling_rate=16000)
@@ -352,11 +363,15 @@ def main():
 
     max_audio_length = cfg.get("max_audio_length", 30.0)
 
+    MIN_AUDIO_LENGTH = 0.3  # seconds; shorter clips collapse to a
+    # 0-length feature sequence after conv subsampling and crash the
+    # model forward pass (or corrupt CTC alignment).
+
     def prepare(row):
         audio = row[audio_column]
         duration = len(audio["array"]) / audio["sampling_rate"]
 
-        if duration > max_audio_length:
+        if duration < MIN_AUDIO_LENGTH or duration > max_audio_length:
             row["keep"] = False
             row["input_values"] = np.zeros(0, dtype=np.float32)
             row["labels"] = []
@@ -475,17 +490,26 @@ def main():
         processing_class=processor,
         callbacks=[
             EarlyStoppingCallback(
-                early_stopping_patience=5,
+                early_stopping_patience=15,
                 early_stopping_threshold=0.001,
             )
         ],
     )
 
-    trainer.train(
-        resume_from_checkpoint=cfg.get(
-            "resume_from_checkpoint"
-        )
-    )
+    checkpoint_dir = output_dir / "checkpoints"
+    last_checkpoint = None
+    if cfg.get("resume_from_checkpoint") and checkpoint_dir.is_dir():
+        last_checkpoint = get_last_checkpoint(str(checkpoint_dir))
+        if last_checkpoint is not None:
+            print(f"Resuming from checkpoint: {last_checkpoint}", flush=True)
+        else:
+            print(
+                f"resume_from_checkpoint is enabled but no checkpoint "
+                f"found under {checkpoint_dir}; starting fresh.",
+                flush=True,
+            )
+
+    trainer.train(resume_from_checkpoint=last_checkpoint)
 
     metrics = trainer.evaluate()
 
@@ -497,6 +521,7 @@ def main():
             trainer.model,
             processor,
             best_dir,
+            args.target_adapter_lang if args.target_adapter_lang is not None else
             cfg.get("target_adapter_lang", "guz"),
         )
 

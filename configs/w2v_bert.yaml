@@ -5,7 +5,7 @@ model_name: facebook/w2v-bert-2.0
 max_audio_length: 30.0
 blank_index: 0
 freeze_wav2vec: false
-number_of_epochs: 10
+number_of_epochs: 12
 batch_size: 1
 test_batch_size: 1
 grad_accumulation_factor: 16
@@ -14,6 +14,8 @@ encoder_learning_rate: 1.0e-05
 precision: fp32
 track_compute: true
 checkpoint_steps: 100
+eval_steps: 1000
+early_stopping_patience: 3
 save_each_epoch: true
 resume_from_checkpoint: true
 save_best_model: true

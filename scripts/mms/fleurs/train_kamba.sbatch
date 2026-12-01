@@ -45,6 +45,7 @@ torchrun \
     -m src.finetuning.mms_train \
     --config configs/mms.yaml \
     --dataset-config Kamba \
+    --target-adapter-lang kam \
     --output-dir "$OUTPUT"
 
 echo "Training completed: $(date)"

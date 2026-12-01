@@ -45,6 +45,7 @@ torchrun \
     -m src.finetuning.mms_train \
     --config configs/mms.yaml \
     --dataset-config Luhya \
+    --target-adapter-lang luy \
     --output-dir "$OUTPUT"
 
 echo "Training completed: $(date)"

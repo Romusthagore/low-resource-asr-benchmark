@@ -45,6 +45,7 @@ torchrun \
     -m src.finetuning.mms_train \
     --config configs/mms.yaml \
     --dataset-config Somali \
+    --target-adapter-lang so \
     --output-dir "$OUTPUT"
 
 echo "Training completed: $(date)"

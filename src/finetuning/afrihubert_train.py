@@ -125,6 +125,20 @@ def parse_args():
     )
 
     parser.add_argument(
+        "--extra-dataset-name",
+        action="append",
+        default=None,
+        help=(
+            "Additional dataset id to combine with --dataset-name "
+            "into one training set (e.g. Health + Agriculture for "
+            "the same language). Repeat the flag for more than one "
+            "extra dataset. Only takes effect together with "
+            "--dataset-name; existing single-dataset invocations are "
+            "completely unaffected."
+        ),
+    )
+
+    parser.add_argument(
         "--model-name",
         default=None,
         help=(
@@ -139,6 +153,18 @@ def parse_args():
         help=(
             "Directory for checkpoints and metrics, overriding "
             "'output_dir' from the config file."
+        ),
+    )
+
+    parser.add_argument(
+        "--number-of-epochs",
+        type=int,
+        default=None,
+        help=(
+            "Number of training epochs, overriding 'number_of_epochs' "
+            "from the config file. Only takes effect when explicitly "
+            "passed; the master YAML configs and all existing "
+            "invocations are completely unaffected."
         ),
     )
 
@@ -159,8 +185,8 @@ def set_seed(seed):
         torch.cuda.manual_seed(seed)
 
 
-def load_train_eval_splits(config):
-    """Load the dataset and return (train_dataset, eval_dataset).
+def _load_single_domain(dataset_id, config):
+    """Load one domain\'s (train, eval) split.
 
     Uses `load_dataset_with_splits`, which already returns canonical
     keys ("train", "validation", "test") for whichever splits actually
@@ -175,7 +201,7 @@ def load_train_eval_splits(config):
     """
 
     dataset = load_dataset_with_splits(
-        config["dataset_name"],
+        dataset_id,
         audio_column=config.get("audio_column", "audio"),
     )
 
@@ -185,7 +211,10 @@ def load_train_eval_splits(config):
         return train_dataset, dataset["validation"]
 
     val_pct = config.get("fallback_validation_pct", 0.1)
-    print(f"No validation split found; carving out {val_pct:.0%} of train.")
+    print(
+        f"No validation split found for {dataset_id}; "
+        f"carving out {val_pct:.0%} of train."
+    )
 
     if "speaker_name" in train_dataset.column_names:
         from sklearn.model_selection import GroupShuffleSplit
@@ -215,36 +244,101 @@ def load_train_eval_splits(config):
     return train_split, eval_split
 
 
-def prepare_examples(dataset, max_audio_length, text_column):
-    examples = []
+def load_train_eval_splits(config):
+    """Load the dataset(s) and return (train_dataset, eval_dataset).
 
-    for example in dataset:
+    `config["dataset_name"]` may be a single path/repo id (unchanged
+    behavior), or a list of them to combine multiple domains (e.g.
+    Health + Agriculture for the same language) into one larger
+    training set. Each domain is loaded and split independently (the
+    speaker-disjoint validation carve-out still applies per domain),
+    then concatenated with `datasets.concatenate_datasets` -- this
+    does not duplicate audio on disk, it just builds a combined index
+    over the existing underlying shards.
+    """
+
+    dataset_names = config["dataset_name"]
+    if isinstance(dataset_names, str):
+        dataset_names = [dataset_names]
+
+    train_splits = []
+    eval_splits = []
+
+    for dataset_id in dataset_names:
+        train_split, eval_split = _load_single_domain(dataset_id, config)
+        train_splits.append(train_split)
+        eval_splits.append(eval_split)
+
+    if len(train_splits) == 1:
+        return train_splits[0], eval_splits[0]
+
+    from datasets import concatenate_datasets
+
+    combined_train = concatenate_datasets(train_splits)
+    combined_eval = concatenate_datasets(eval_splits)
+
+    print(
+        f"Combined {len(dataset_names)} domains: "
+        f"train={len(combined_train)}, eval={len(combined_eval)}"
+    )
+
+    return combined_train, combined_eval
+
+
+def prepare_examples(dataset, max_audio_length, text_column):
+    """Lazy, indexable view over valid examples.
+
+    Audio is decoded only on access (__getitem__), not eagerly during
+    construction. Large domains (Culture, Agriculture, Health) can be
+    100x the size of Fleurs; eagerly decoding everything into a Python
+    list OOMs regardless of --mem. Filtering still requires decoding
+    each example once, but `.filter()` streams and does not retain
+    decoded waveforms afterward.
+    """
+
+    MIN_AUDIO_LENGTH = 0.3  # seconds; shorter clips collapse to a
+    # 0-length feature sequence after conv subsampling and crash the
+    # model forward pass (or corrupt CTC alignment).
+
+    def valid_example(example):
         audio = example["audio"]
         waveform = audio["array"]
         sampling_rate = audio["sampling_rate"]
-
         if len(waveform) == 0:
-            continue
-
+            return False
         duration = len(waveform) / sampling_rate
-
+        if duration < MIN_AUDIO_LENGTH:
+            return False
         if duration > max_audio_length:
-            continue
+            return False
+        return bool(example[text_column])
 
-        text = example[text_column]
+    filtered = dataset.filter(valid_example, desc="Filter invalid examples")
 
-        if not text:
-            continue
+    class LazyExamples:
+        def __init__(self, ds, text_column):
+            self._ds = ds
+            self._text_column = text_column
 
-        examples.append(
-            {
-                "audio": waveform,
-                "sampling_rate": sampling_rate,
-                "sentence": text,
+        def __len__(self):
+            return len(self._ds)
+
+        def __getitem__(self, index):
+            if isinstance(index, slice):
+                return [self[i] for i in range(*index.indices(len(self)))]
+            example = self._ds[index]
+            audio = example["audio"]
+            return {
+                "audio": audio["array"],
+                "sampling_rate": audio["sampling_rate"],
+                "sentence": example[self._text_column],
             }
-        )
 
-    return examples
+        def __iter__(self):
+            for i in range(len(self)):
+                yield self[i]
+
+    return LazyExamples(filtered, text_column)
 
 
 def build_character_vocabulary(examples):
@@ -501,13 +595,21 @@ def main():
     config = load_config(args.config)
 
     if args.dataset_name is not None:
-        config["dataset_name"] = args.dataset_name
+        if args.extra_dataset_name:
+            config["dataset_name"] = (
+                [args.dataset_name] + args.extra_dataset_name
+            )
+        else:
+            config["dataset_name"] = args.dataset_name
 
     if args.model_name is not None:
         config["model_name"] = args.model_name
 
     if args.output_dir is not None:
         config["output_dir"] = args.output_dir
+
+    if args.number_of_epochs is not None:
+        config["number_of_epochs"] = args.number_of_epochs
 
     context = setup_distributed()
     distributed = context["distributed"]
@@ -674,6 +776,8 @@ def main():
     # Full-state checkpoint for automatic resume.
     checkpoint_file = output_dir / "last_checkpoint.pt"
     checkpoint_interval = int(config["checkpoint_steps"])
+    eval_interval = int(config.get("eval_steps", 0))
+    early_stopping_patience = int(config.get("early_stopping_patience", 0))
     save_each_epoch = config["save_each_epoch"]
     resume_enabled = config["resume_from_checkpoint"]
     save_best_model = config["save_best_model"]
@@ -700,6 +804,8 @@ def main():
     optimizer_steps = 0
     start_epoch = 0
     start_batch = 0
+    patience_counter = 0
+    stop_training = False
 
     resume_running_loss = 0.0
     resume_batch_count = 0
@@ -908,10 +1014,8 @@ def main():
             rank=rank,
             world_size=world_size,
         )
-        epoch_examples = [train_examples[i] for i in epoch_indices]
-
         total_batches = (
-            len(epoch_examples) + config["batch_size"] - 1
+            len(epoch_indices) + config["batch_size"] - 1
         ) // config["batch_size"]
 
         first_batch = start_batch if epoch == start_epoch else 0
@@ -930,9 +1034,8 @@ def main():
 
         for batch_index in range(first_batch, total_batches):
             start = batch_index * config["batch_size"]
-            batch = epoch_examples[
-                start:start + config["batch_size"]
-            ]
+            batch_indices = epoch_indices[start:start + config["batch_size"]]
+            batch = [train_examples[i] for i in batch_indices]
 
             (
                 input_values,
@@ -1033,6 +1136,91 @@ def main():
                             flush=True,
                         )
 
+                if (
+                    eval_interval > 0
+                    and optimizer_steps % eval_interval == 0
+                    and not is_last_batch
+                    and is_main_process(context)
+                ):
+                    step_metrics = evaluate_model(
+                        model=unwrap_model(model),
+                        eval_examples=eval_examples,
+                        vocabulary=vocabulary,
+                        batch_size=config["test_batch_size"],
+                        device=device,
+                        ctc_loss=ctc_loss,
+                    )
+                    model.train()
+
+                    step_current_metric = step_metrics[best_metric]
+                    step_improved = (
+                        step_current_metric < best_wer
+                        if best_mode == "min"
+                        else step_current_metric > best_wer
+                    )
+
+                    print(
+                        f"[step {optimizer_steps}] eval_loss: "
+                        f"{step_metrics['eval_loss']:.4f} - WER: "
+                        f"{step_metrics['wer']:.4f} - CER: "
+                        f"{step_metrics['cer']:.4f}",
+                        flush=True,
+                    )
+
+                    if save_best_model and step_improved:
+                        best_wer = step_current_metric
+
+                        save_checkpoint(
+                            output_dir / "best_model.pt",
+                            unwrap_model(model).state_dict(),
+                        )
+
+                        step_record = {
+                            "epoch": epoch + 1,
+                            "optimizer_step": optimizer_steps,
+                            **step_metrics,
+                        }
+
+                        with open(
+                            output_dir / "best_metrics.json",
+                            "w",
+                            encoding="utf-8",
+                        ) as f:
+                            json.dump(step_record, f, indent=2)
+
+                        metrics_history.append(step_record)
+
+                        with open(
+                            output_dir / "metrics.json", "w", encoding="utf-8"
+                        ) as f:
+                            json.dump(metrics_history, f, indent=2)
+
+                        print(
+                            f"New best model saved at step "
+                            f"{optimizer_steps} ({best_metric}: {best_wer:.4f})",
+                            flush=True,
+                        )
+
+                    if step_improved:
+                        patience_counter = 0
+                    else:
+                        patience_counter += 1
+
+                    if (
+                        early_stopping_patience > 0
+                        and patience_counter >= early_stopping_patience
+                    ):
+                        stop_training = True
+                        print(
+                            f"Early stopping: no improvement for "
+                            f"{patience_counter} evaluations "
+                            f"(step {optimizer_steps})",
+                            flush=True,
+                        )
+
+                if stop_training:
+                    break
+
         # Aggregate training statistics across all processes.
         train_stats = torch.tensor(
             [running_loss, float(batch_count), float(unk_counter[0])],
@@ -1120,6 +1308,24 @@ def main():
                 )
 
 
+            if improved:
+                patience_counter = 0
+            else:
+                patience_counter += 1
+
+            if (
+                early_stopping_patience > 0
+                and patience_counter >= early_stopping_patience
+            ):
+                stop_training = True
+                print(
+                    f"Early stopping: no improvement for "
+                    f"{patience_counter} evaluations "
+                    f"(epoch {epoch + 1})",
+                    flush=True,
+                )
+
+
         # Broadcast the best validation metric from rank 0.
         if distributed:
             best_score = torch.tensor(
@@ -1149,6 +1355,9 @@ def main():
 
         barrier(context)
         start_batch = 0
+
+        if stop_training:
+            break
 
     # Final artifacts are written only by rank 0.
     barrier(context)

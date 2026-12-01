@@ -58,19 +58,24 @@ def _find_parquet_shard_dir(path: str) -> Optional[str]:
     """Look for a directory containing per-split parquet shards.
 
     Checks `path` itself and `path/data` for files named like
-    `train-00000.parquet`, `dev-00001.parquet`, `test-00002.parquet`.
-    Returns that directory's path, or None if no such layout is found.
+    `train-00000.parquet`, `dev-00001.parquet`, `test-00002.parquet`,
+    searching recursively (e.g. `data/<domain>/train-*.parquet`, as
+    produced by the combined multi-domain Hub datasets), since
+    `datasets.load_dataset("parquet", data_dir=...)` itself discovers
+    shards recursively. Returns the directory to hand to `load_dataset`,
+    or None if no such layout is found anywhere under the candidates.
     """
     candidates = [path, os.path.join(path, "data")]
     for cand in candidates:
         if not os.path.isdir(cand):
             continue
-        for f in os.listdir(cand):
-            if not f.lower().endswith(".parquet"):
-                continue
-            stem_prefix = f.lower().split("-", 1)[0].split("_", 1)[0]
-            if stem_prefix in _ALL_ALIASES:
-                return cand
+        for _root, _dirs, files in os.walk(cand):
+            for f in files:
+                if not f.lower().endswith(".parquet"):
+                    continue
+                stem_prefix = f.lower().split("-", 1)[0].split("_", 1)[0]
+                if stem_prefix in _ALL_ALIASES:
+                    return cand
     return None
 
 
@@ -147,9 +152,31 @@ def load_dataset_with_splits(
         shard_dir = _find_parquet_shard_dir(dataset_id)
         if shard_dir is not None:
             # Richest layout: parquet shards already embed audio + text.
-            # `datasets` auto-detects splits from the "train-", "dev-",
-            # "test-" filename prefixes.
-            loaded = load_dataset("parquet", data_dir=shard_dir, **load_kwargs)
+            # Build the split -> files mapping ourselves, restricted to
+            # "*.parquet", instead of passing data_dir= (which sweeps up
+            # any stray non-parquet manifest sitting alongside the shards,
+            # e.g. a leftover train.tsv / dev.tsv / test.tsv, and crashes
+            # the parquet builder when it tries to parse one as parquet).
+            parquet_files: Dict[str, list] = {}
+            for root, _dirs, files in os.walk(shard_dir):
+                for fname in sorted(files):
+                    if not fname.lower().endswith(".parquet"):
+                        continue
+                    stem_prefix = fname.lower().split("-", 1)[0].split("_", 1)[0]
+                    if stem_prefix not in _ALL_ALIASES:
+                        continue
+                    canon = _canonical_split_name(stem_prefix)
+                    parquet_files.setdefault(canon, []).append(
+                        os.path.join(root, fname)
+                    )
+            if not parquet_files:
+                raise FileNotFoundError(
+                    f"No '*.parquet' shards with a recognized split prefix "
+                    f"found under {shard_dir!r}."
+                )
+            for canon in parquet_files:
+                parquet_files[canon].sort()
+            loaded = load_dataset("parquet", data_files=parquet_files, **load_kwargs)
             datasets_dict = {
                 _canonical_split_name(name): ds for name, ds in loaded.items()
             }

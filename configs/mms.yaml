@@ -10,7 +10,7 @@ audio_column: audio
 text_column: transcripts
 max_audio_length: 30.0
 num_proc: 1
-epochs: 15
+epochs: 25
 batch_size: 8
 eval_batch_size: 12
 learning_rate: 0.001
@@ -20,5 +20,5 @@ fp16: true
 bf16: false
 max_train_samples: null
 max_eval_samples: null
-resume_from_checkpoint: false
+resume_from_checkpoint: true
 gradient_accumulation: 2

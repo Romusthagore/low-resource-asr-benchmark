@@ -21,7 +21,7 @@ export PYTHONUNBUFFERED=1
 export NCCL_DEBUG=WARN
 
 export HF_HOME=/network/scratch/a/ahomagnr/hf_cache
-export HF_DATASETS_CACHE=$HF_HOME/datasets
+export HF_DATASETS_CACHE="${SLURM_TMPDIR}/hf_cache_datasets"
 export HF_HUB_CACHE=$HF_HOME/hub
 export TMPDIR=/network/scratch/a/ahomagnr/tmp
 
