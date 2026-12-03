@@ -4,7 +4,7 @@
 #SBATCH --constraint=turing
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=4
-#SBATCH --mem=360G
+#SBATCH --mem=250G
 #SBATCH --time=72:00:00
 #SBATCH --output=logs/w2vbert-somali-all-%j.out
 #SBATCH --error=logs/w2vbert-somali-all-%j.err
@@ -28,7 +28,7 @@ export TMPDIR=/network/scratch/a/ahomagnr/tmp
 mkdir -p "$HF_DATASETS_CACHE" "$HF_HUB_CACHE" "$TMPDIR"
 trap 'rm -rf "$HF_DATASETS_CACHE"' EXIT
 
-DATASET="/network/scratch/a/ahomagnr/DDD/DDD-Kenya-All/Somali"
+DATASET=/network/scratch/a/ahomagnr/DDD/DDD-Kenya-Combined-ASR/somali
 
 OUTPUT="/network/scratch/a/ahomagnr/low-resource-asr-benchmark/outputs/w2v_bert/all_somali/run_001"
 

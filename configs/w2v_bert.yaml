@@ -10,7 +10,7 @@ batch_size: 1
 test_batch_size: 1
 grad_accumulation_factor: 16
 learning_rate: 0.001
-encoder_learning_rate: 1.0e-05
+encoder_learning_rate: 5.0e-05
 precision: fp32
 track_compute: true
 checkpoint_steps: 100

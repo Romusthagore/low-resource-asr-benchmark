@@ -4,7 +4,7 @@
 #SBATCH --constraint=turing
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=4
-#SBATCH --mem=360G
+#SBATCH --mem=250G
 #SBATCH --time=72:00:00
 #SBATCH --output=logs/w2vbert-gusii-all-%j.out
 #SBATCH --error=logs/w2vbert-gusii-all-%j.err
